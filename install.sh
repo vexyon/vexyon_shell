@@ -198,10 +198,10 @@ PKGS=(
   #   psmisc          `fuser`: the privacy widget's camera check
   hyprpicker pacman-contrib libpulse psmisc
   # --- File Manager --------------------------------------------------------
-  #   xdg-user-dirs   the sidebar's Desktop/Documents/Downloads… at the paths
-  #                   user-dirs.dirs configures (~/Documentos…); when that file
-  #                   does not exist yet, the File Manager runs
-  #                   xdg-user-dirs-update once, as every desktop does at login.
+  #   xdg-user-dirs   `xdg-user-dir`, which apps use to find Documents,
+  #                   Downloads… in user-dirs.dirs (the shell writes and keeps
+  #                   that file in its language; xdg-user-dirs-update, run by
+  #                   this package at login, is switched off per user below).
   #   (wl-clipboard, already above, carries the system clipboard: copy/cut/
   #   paste between File Manager windows and with other programs.)
   xdg-user-dirs
@@ -765,13 +765,15 @@ mkdir -p "$HOME/.config/vexyon" "$HOME/.config/hypr" \
 
 # User folders (Desktop/Escritorio, Pictures/Imágenes…): the shell creates them
 # ONCE, in its own language, when the welcome screen is closed (that is where
-# the language is picked) — never the installer, never again. Until then
-# nothing may create them in the system's language: xdg-user-dirs-update,
-# which the xdg-user-dirs package runs at login, is switched off for this user
-# here. Only while the user has no folders configured yet, and never over a
-# user-dirs.conf of their own.
-if [ ! -e "$HOME/.config/user-dirs.dirs" ] && [ ! -e "$HOME/.config/user-dirs.conf" ]; then
-  printf '%s\n' "# Vexyon: the shell creates the user folders once, in its language." \
+# the language is picked), and keeps them in that language afterwards — never
+# the installer. Nothing may create them in the system's language:
+# xdg-user-dirs-update, which the xdg-user-dirs package runs at every login
+# (before the shell starts), adds any folder missing from user-dirs.dirs in
+# the system's language (0.20 added Projects: ~/Proyectos under es_ES) and is
+# switched off for this user here, also when user-dirs.dirs already exists.
+# Never over a user-dirs.conf of their own.
+if [ ! -e "$HOME/.config/user-dirs.conf" ]; then
+  printf '%s\n' "# Vexyon: the shell keeps the user folders in its language." \
     "enabled=False" > "$HOME/.config/user-dirs.conf"
 fi
 
