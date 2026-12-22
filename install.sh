@@ -9,7 +9,8 @@
 #    config/vexyon  -> ~/.config/vexyon
 #    config/hypr    -> ~/.config/hypr        (an existing hyprland.lua is backed up)
 #    share/vexyon   -> ~/.local/share/vexyon
-#    config/vexyon/bin/* -> ~/.local/bin
+#    rust/          -> built here with cargo -> ~/.config/vexyon/bin
+#    ~/.config/vexyon/bin/* -> linked in ~/.local/bin
 #  Idempotent; safe to re-run to update.
 #
 #  Salida: en pantalla solo un paso por línea (spinner + ✓/✗); el detalle
@@ -24,10 +25,8 @@ VEXYON_VERSION="3.0"
 
 # El uploader web de GitHub (drag & drop) QUITA el bit ejecutable — todo llega
 # como 100644 venga como venga. Re-asegurar +x ANTES de que nada los invoque,
-# acotado a config/vexyon/bin: ese directorio contiene SOLO helpers ejecutables
-# (install.sh ejecuta vexyon-gpu-detect directamente desde el repo; el resto se
-# despliega con +x vía link_helpers / install -Dm755). Nada más lo necesita:
-# QML/confs/JSON se copian como datos y el bridge se invoca con `python3`.
+# acotado a config/vexyon/bin (vexyon-start). Nada más lo necesita: QML/confs/
+# JSON se copian como datos y los demás ayudantes los compila cargo (rust/).
 chmod +x "$SRC"/config/vexyon/bin/* 2>/dev/null || true
 
 # --- Log --------------------------------------------------------------------
@@ -149,10 +148,10 @@ fi
 # --- Dependencies ----------------------------------------------------------
 PKGS=(
   hyprland quickshell jq hyprsunset ghostty fish
-  python python-pillow
-  # python-gobject: vexyon-portal, the file chooser behind the desktop portal
-  # (the Vexyon file manager opens when an app asks for a file).
-  python-gobject
+  # Vexyon's helpers (rust/) are built on this machine: a C linker, and dbus +
+  # pkgconf for vexyon-portal, the file chooser behind the desktop portal.
+  # The Rust compiler itself is added below, only when there is none.
+  gcc pkgconf dbus
   qt6-base qt6-declarative qt6-svg
   # qt6-imageformats: lector WebP de Qt. qt6-base solo trae PNG/JPEG/GIF/BMP y
   # el selector de foto de perfil ofrece *.webp: sin él un avatar WebP no carga
@@ -255,6 +254,9 @@ if command -v pacman >/dev/null 2>&1; then
   fi
 fi
 
+# Rust: `rust` and `rustup` conflict, so whichever is already there stays.
+command -v cargo >/dev/null 2>&1 || PKGS+=(rust)
+
 section "Dependencies"
 if [ "${VEXYON_SKIP_PKGS:-0}" = "1" ]; then
   note "VEXYON_SKIP_PKGS=1 — skipping package install"
@@ -290,6 +292,26 @@ elif command -v pacman >/dev/null 2>&1; then
 else
   warn "pacman not found — install these manually: ${PKGS[*]} ${MOD_PKGS[*]}"
 fi
+
+# --- Vexyon's helpers (Rust) --------------------------------------------------
+# rust/ builds three programs: vexyon-tools, every helper the shell calls (it
+# acts as the name it is called by: `vexyon-tools --list`), vexyon-modules (the
+# only one that runs as root) and vexyon-portal. Built before anything is
+# deployed: if it fails, the installation that is there stays as it was.
+section "Vexyon tools"
+RUST_TARGET="${XDG_CACHE_HOME:-$HOME/.cache}/vexyon/rust-target"
+TOOLS="$RUST_TARGET/release"
+build_tools() {
+  # rustup without a toolchain: cargo exists but cannot run
+  if ! (cd "$SRC/rust" && cargo --version) >/dev/null 2>&1; then
+    command -v rustup >/dev/null 2>&1 || { echo "cargo not found (package: rust)"; return 1; }
+    rustup toolchain install stable --profile minimal || return 1
+    export RUSTUP_TOOLCHAIN=stable
+  fi
+  (cd "$SRC/rust" && CARGO_TARGET_DIR="$RUST_TARGET" cargo build --release --locked) || return 1
+  [ -x "$TOOLS/vexyon-tools" ] && [ -x "$TOOLS/vexyon-modules" ] && [ -x "$TOOLS/vexyon-portal" ]
+}
+step "Building the helpers (Rust, about a minute the first time)" build_tools
 
 # --- System integration -----------------------------------------------------
 section "System integration"
@@ -332,8 +354,8 @@ fi
 # hand-written one is never replaced.
 PORTAL_CONF=/etc/xdg/xdg-desktop-portal/hyprland-portals.conf
 install_file_chooser() {
-  sudo install -D -m 0755 -o root -g root "$SRC/config/vexyon/bin/vexyon-portal" /usr/local/lib/vexyon/vexyon-portal
-  sudo install -D -m 0755 -o root -g root "$SRC/config/vexyon/bin/vexyon-pick" /usr/local/lib/vexyon/vexyon-pick
+  sudo install -D -m 0755 -o root -g root "$TOOLS/vexyon-portal" /usr/local/lib/vexyon/vexyon-portal
+  sudo install -D -m 0755 -o root -g root "$TOOLS/vexyon-tools" /usr/local/lib/vexyon/vexyon-pick
   sudo install -D -m 0644 "$SRC/share/vexyon/portal/vexyon.portal" /usr/share/xdg-desktop-portal/portals/vexyon.portal
   sudo install -d -m 0755 /usr/share/dbus-1/services
   printf '[D-BUS Service]\nName=org.freedesktop.impl.portal.desktop.vexyon\nExec=/usr/local/lib/vexyon/vexyon-portal\n' \
@@ -353,7 +375,7 @@ fi
 # Requisite=graphical-session.target and Hyprland does not start it, so every
 # portal request failed with "startup job failed". The shell starts this
 # target once it is up and vexyon-start stops it at logout
-# (config/vexyon/bin/vexyon-session), the way sway-session.target works.
+# (vexyon-session, rust/src/session.rs), the way sway-session.target works.
 try_step "Session target (graphical-session.target for the portals)" \
   "file choosers and screen sharing may not start" \
   bash -c 'sudo install -d -m 0755 /etc/systemd/user &&
@@ -455,7 +477,7 @@ write_gate() {   # <unit> <module id> <module name>
 
 install_modules_system() {
   local u
-  sudo install -D -m 0755 -o root -g root "$SRC/config/vexyon/bin/vexyon-modules" "$MOD_HELPER"
+  sudo install -D -m 0755 -o root -g root "$TOOLS/vexyon-modules" "$MOD_HELPER"
   sudo install -D -m 0644 -o root -g root "$SRC/config/polkit/org.vexyon.modules.policy" \
     /usr/share/polkit-1/actions/org.vexyon.modules.policy
   sudo install -d -m 0755 -o root -g root /var/lib/vexyon "$MOD_STATE"
@@ -818,8 +840,12 @@ deploy_trees() {
   for l in vexyon-airdrop vexyon-omdrop-compat; do
     if [ -L "$HOME/.local/bin/$l" ]; then rm -f "$HOME/.local/bin/$l"; fi
   done
-  # bytecode cache del working copy del repo — no desplegarlo
+  # Los ayudantes en Python y bash que ahora son Rust (el puente vivía en
+  # bridge/), y el generador de fondos, que ya no existe.
+  rm -f "$HOME/.config/vexyon/bridge/vexyon-bridge.py" "$HOME/.config/vexyon/bin/vexyon-wallpaper-gen"
   rm -rf "$HOME/.config/vexyon/bridge/__pycache__"
+  rmdir "$HOME/.config/vexyon/bridge" 2>/dev/null || true
+  if [ -L "$HOME/.local/bin/vexyon-wallpaper-gen" ]; then rm -f "$HOME/.local/bin/vexyon-wallpaper-gen"; fi
   if [ -n "$user_cfg" ]; then
     mv "$user_cfg" "$HOME/.config/vexyon/shell.json"
   fi
@@ -835,13 +861,20 @@ deploy_trees() {
 step "Deploying shell to ~/.config and ~/.local/share/vexyon" deploy_trees
 
 link_helpers() {
-  local f
+  local f bin="$HOME/.config/vexyon/bin"
+  # install to a new file, then rename: the ones in use now keep running
+  for f in vexyon-tools vexyon-modules vexyon-portal; do
+    install -Dm755 "$TOOLS/$f" "$bin/.$f.new" && mv -f "$bin/.$f.new" "$bin/$f" || return 1
+  done
+  while IFS= read -r f; do
+    [ "$f" = vexyon-seed ] && continue   # NixOS only: here this script seeds
+    ln -sfn vexyon-tools "$bin/$f"
+  done < <("$bin/vexyon-tools" --list)
   for f in "$HOME/.config/vexyon/bin/"*; do
     [ -f "$f" ] || continue
     chmod +x "$f"
     ln -sf "$f" "$HOME/.local/bin/$(basename "$f")"
   done
-  chmod +x "$HOME/.config/vexyon/bridge/vexyon-bridge.py"
 
   # ~/.local/bin en el PATH de las shells interactivas: el shell objetivo es
   # Fish → fish_add_path en config.fish, idempotente (guard por grep, sin
@@ -855,7 +888,7 @@ link_helpers() {
     printf '\n# Vexyon: helper scripts (~/.local/bin) en PATH\nfish_add_path %s/.local/bin\n' "$HOME" >> "$fish_cfg"
   fi
 }
-step "Linking helper scripts into ~/.local/bin" link_helpers
+step "Installing the helpers (~/.config/vexyon/bin, linked in ~/.local/bin)" link_helpers
 SUMMARY+=("Shell deployed to ~/.config/vexyon (existing shell.json preserved)")
 
 # Distribución de teclado: Hyprland NO hereda la elegida en el instalador del
@@ -901,75 +934,8 @@ fi
 # La lista es EXPLÍCITA a propósito: sembrar "todo default que falte" devolvería
 # a la vida cualquier bind que el usuario haya borrado a conciencia.
 seed_media_keybinds() {
-  python3 - "$HOME/.config/vexyon/shell.json" \
-             "$HOME/.local/share/vexyon/defaults/keybinds.json" <<'PYEOF'
-import json, os, sys
-sj, dk = sys.argv[1], sys.argv[2]
-cfg = json.load(open(sj))
-defaults = json.load(open(dk))
-kbs = cfg.setdefault("keybinds", [])
-before = list((cfg.get("state") or {}).get("migrations") or []) if isinstance(cfg.get("state"), dict) else []
-have_ids = {k.get("id") for k in kbs}
-combos = {(tuple(sorted(k.get("mods", []))), k.get("key")) for k in kbs}
-# 3.0: the recorder's default moved from Super+Shift+R to Super+Shift+V.
-# An existing bind moves only while it still sits on the old default and V is
-# free, and only once: a later deliberate choice of R is never undone.
-MIG = "recorder-super-shift-v"
-state = cfg.get("state")
-if not isinstance(state, dict):
-    state = cfg["state"] = {}
-done = state.get("migrations")
-if not isinstance(done, list):
-    done = state["migrations"] = []
-moved = False
-if MIG not in done:
-    for k in kbs:
-        if k.get("id") == "recorder" and sorted(k.get("mods", [])) == ["SHIFT", "SUPER"] and k.get("key") == "R":
-            if (("SHIFT", "SUPER"), "V") not in combos:
-                k["key"] = "V"
-                moved = True
-            break
-    done.append(MIG)
-    combos = {(tuple(sorted(k.get("mods", []))), k.get("key")) for k in kbs}
-# Then Super+R: moved once from either old default (Super+Shift+V since 3.0,
-# Super+Shift+R before), only while Super+R is free. As above, a later
-# deliberate choice is never undone.
-MIG2 = "recorder-super-r"
-moved2 = False
-if MIG2 not in done:
-    for k in kbs:
-        if k.get("id") == "recorder" and sorted(k.get("mods", [])) == ["SHIFT", "SUPER"] and k.get("key") in ("V", "R"):
-            if (("SUPER",), "R") not in combos:
-                k["mods"] = ["SUPER"]
-                k["key"] = "R"
-                moved2 = True
-            break
-    done.append(MIG2)
-    combos = {(tuple(sorted(k.get("mods", []))), k.get("key")) for k in kbs}
-added = []
-LATE = {"vmmanager", "calculator", "recorder"}  # ids anadidos despues de la primera version
-for k in defaults:
-    if k.get("category") != "Media" and k.get("id") not in LATE:
-        continue
-    if k.get("id") in have_ids:
-        continue
-    if (tuple(sorted(k.get("mods", []))), k.get("key")) in combos:
-        continue  # el usuario ya usa esa tecla para otra cosa
-    kbs.append(k)
-    added.append(k["id"])
-if added or MIG not in before or MIG2 not in before:
-    tmp = sj + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, sj)
-    if added:
-        print("seeded: " + ", ".join(added))
-    if moved:
-        print("recorder moved from Super+Shift+R to Super+Shift+V")
-    if moved2:
-        print("recorder moved to Super+R")
-PYEOF
+  "$HOME/.config/vexyon/bin/vexyon-tools" vexyon-seed keybinds \
+    "$HOME/.config/vexyon/shell.json" "$HOME/.local/share/vexyon/defaults/keybinds.json"
 }
 try_step "Seeding new keybinds (media keys, Super+V VM manager, Super+Shift+C calculator, Super+R recorder)" \
   "shell.json unreadable — skipped" \
@@ -978,18 +944,9 @@ try_step "Seeding new keybinds (media keys, Super+V VM manager, Super+Shift+C ca
 # --- Theme & config generation ---------------------------------------------
 section "Theme & config generation"
 
-# Pre-genera el fondo por defecto del tema activo para que el primer arranque
-# nunca quede sin fondo (el seed behavior.wallpaper = "vexyon:default" hace
-# que el servicio Wallpaper lo aplique al entrar en sesión; aquí solo se
-# calienta el cache). Fuera de sesión el generador cae a 2560x1440; al primer
-# login se regenera a la resolución real del monitor (clave distinta de cache).
-try_step "Pre-generating the default wallpaper" \
-  "python-pillow missing? — will retry at login" \
-  python3 "$HOME/.config/vexyon/bin/vexyon-wallpaper-gen"
-
 try_step "Generating Hyprland keybinds/settings from shell.json" \
   "ok if not in a session yet" \
-  python3 "$HOME/.config/vexyon/bridge/vexyon-bridge.py" --oneshot
+  "$HOME/.config/vexyon/bin/vexyon-bridge" --oneshot
 
 # --- GPU: pin DINÁMICO del shell a la GPU integrada -------------------------
 # Requisito: en híbridas (iGPU + Nvidia) el shell corre SIEMPRE en la iGPU y
@@ -998,7 +955,7 @@ try_step "Generating Hyprland keybinds/settings from shell.json" \
 # vexyon-gpu-hotplug, que levanta el pin y reinicia únicamente el compositor
 # (vexyon-start lo relanza dentro de la MISMA sesión de login; el greeter lo
 # respawnea greetd). Al desenchufar, el mismo camino vuelve al pin de iGPU.
-# La decisión vive en config/vexyon/bin/vexyon-gpu-detect (COMPARTIDA entre
+# La decisión vive en vexyon-gpu-detect (rust/src/gpu.rs, COMPARTIDA entre
 # este instalador y el handler): sysfs, boot_vga/vendor ranking, Nvidia nunca
 # candidata, y estado de conectores para el modo actual.
 #
@@ -1013,7 +970,7 @@ GPU_LINK="${VEXYON_GPU_LINK:-/dev/dri/vexyon-igpu}"
 GPU_RULE=/etc/udev/rules.d/90-vexyon-gpu.rules
 GPU_HOT_RULE=/etc/udev/rules.d/91-vexyon-gpu-hotplug.rules
 GPU_LUA="$HOME/.config/hypr/vexyon-gpu.lua"
-GPU_DETECT="$SRC/config/vexyon/bin/vexyon-gpu-detect"
+GPU_DETECT="$HOME/.config/vexyon/bin/vexyon-gpu-detect"
 
 # NUNCA eval-ear la salida a ciegas: si detect falla (p.ej. sin +x tras un
 # upload web, sysfs raro), el subshell hereda el trap ERR (set -E) y su banner
@@ -1043,7 +1000,7 @@ case "$VEXYON_GPU_MODE" in
   pin|nopin-external)
     install_gpu_dynamic() {
       sudo install -Dm755 "$GPU_DETECT" /usr/local/bin/vexyon-gpu-detect
-      sudo install -Dm755 "$SRC/config/vexyon/bin/vexyon-gpu-hotplug" /usr/local/bin/vexyon-gpu-hotplug
+      sudo install -Dm755 "$TOOLS/vexyon-tools" /usr/local/bin/vexyon-gpu-hotplug
       printf 'SUBSYSTEM=="drm", SUBSYSTEMS=="pci", KERNEL=="card[0-9]*", KERNELS=="%s", SYMLINK+="dri/vexyon-igpu"\n' \
         "$VEXYON_GPU_SLOT" | sudo tee "$GPU_RULE" >/dev/null
       # Reacción al hotplug: un cambio de conectores en CUALQUIER card corre

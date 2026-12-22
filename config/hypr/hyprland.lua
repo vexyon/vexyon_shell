@@ -124,7 +124,7 @@ hl.animation({ leaf = "layers",           enabled = true, speed = 4, bezier = "v
 -- ============================================================================
 hl.on("hyprland.start", function()
     -- Bridge daemon: keeps shell.json <-> Hyprland keybinds/settings in sync.
-    hl.exec_cmd("python3 ~/.config/vexyon/bridge/vexyon-bridge.py")
+    hl.exec_cmd("~/.config/vexyon/bin/vexyon-bridge")
 
     -- The Vexyon shell itself (bar, launcher, control center, notifications...).
     hl.exec_cmd("qs -p ~/.config/vexyon/shell.qml")
