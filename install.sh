@@ -219,7 +219,9 @@ MOD_PKGS=(
   # TPM for Windows 11, shared folders, UEFI firmware, and passt — the
   # "Private NAT + port forwarding" adapter mode (user-mode networking that
   # neither Docker nor the firewall can cut; libvirt starts it per VM).
-  libvirt dnsmasq virt-viewer swtpm virtiofsd edk2-ovmf passt
+  # fuse3: the files copied inside a VM show up here as a folder (sshfs
+  # brings it too; named because the VM manager uses it by itself).
+  libvirt dnsmasq virt-viewer swtpm virtiofsd edk2-ovmf passt fuse3
 )
 # QEMU: qemu-desktop, unless some QEMU is already installed. qemu-full and
 # qemu-base conflict with it, and `pacman --noconfirm` answers "no" to the
@@ -296,8 +298,11 @@ fi
 # --- Vexyon's helpers (Rust) --------------------------------------------------
 # rust/ builds three programs: vexyon-tools, every helper the shell calls (it
 # acts as the name it is called by: `vexyon-tools --list`), vexyon-modules (the
-# only one that runs as root) and vexyon-portal. Built before anything is
-# deployed: if it fails, the installation that is there stays as it was.
+# only one that runs as root) and vexyon-portal; and one library,
+# libvexyon_viewer.so, that virt-viewer loads for drag and drop. (rust/guest,
+# what runs inside the VMs, is not built here: it comes ready in
+# share/vexyon/guest.) Built before anything is deployed: if it fails, the
+# installation that is there stays as it was.
 section "Vexyon tools"
 RUST_TARGET="${XDG_CACHE_HOME:-$HOME/.cache}/vexyon/rust-target"
 TOOLS="$RUST_TARGET/release"
@@ -308,8 +313,8 @@ build_tools() {
     rustup toolchain install stable --profile minimal || return 1
     export RUSTUP_TOOLCHAIN=stable
   fi
-  (cd "$SRC/rust" && CARGO_TARGET_DIR="$RUST_TARGET" cargo build --release --locked) || return 1
-  [ -x "$TOOLS/vexyon-tools" ] && [ -x "$TOOLS/vexyon-modules" ] && [ -x "$TOOLS/vexyon-portal" ]
+  (cd "$SRC/rust" && CARGO_TARGET_DIR="$RUST_TARGET" cargo build --release --locked --workspace) || return 1
+  [ -f "$TOOLS/libvexyon_viewer.so" ] && [ -x "$TOOLS/vexyon-tools" ] && [ -x "$TOOLS/vexyon-modules" ] && [ -x "$TOOLS/vexyon-portal" ]
 }
 step "Building the helpers (Rust, about a minute the first time)" build_tools
 
@@ -672,37 +677,71 @@ else
 fi
 
 # --- VM guest tools disc (module "vm") ---------------------------------------
-# The "Guest Additions" for Windows guests: the virtio-win ISO, whose
-# virtio-win-guest-tools.exe installs the virtio drivers, the QXL display
-# driver, the SPICE agent (clipboard, auto-resize) and the QEMU guest agent.
-# Arch packages it only in the AUR, so the installer fetches the official
-# Fedora download — the same file and SHA-256 that nixpkgs pins for its
-# virtio-win 0.1.285-1 — and keeps it in /usr/local/share/vexyon (not
-# /usr/share/virtio-win, which an AUR package would own). Skipped when the
-# right file is already there; a failure only means the VM manager says the
-# disc is missing and how to get it back (run the installer again).
-GT_URL=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.285-1/virtio-win.iso
-GT_SHA=e14cf2b94492c3e925f0070ba7fdfedeb2048c91eea9c5a5afb30232a3976331
-GT_ISO=/usr/local/share/vexyon/virtio-win.iso
-fetch_guest_tools() {
+# The discs the VM manager puts into the virtual machines, in
+# /usr/local/share/vexyon:
+#   virtio-win.iso    Fedora's official one: Windows needs its drivers to be
+#                     installed on virtio disks. Arch packages it only in the
+#                     AUR, so it is downloaded: the same file and SHA-256 that
+#                     nixpkgs pins for its virtio-win 0.1.302-1.
+#   vexyon-tools.iso  Vexyon Guest Tools: vexyon-guest for Windows and Linux
+#                     (share/vexyon/guest) plus what it installs in Windows:
+#                     virtio-win-guest-tools.exe (drivers, SPICE agent, QEMU
+#                     guest agent) and WinFsp (shared folders).
+# What is already there and right is not downloaded again; a failure only means
+# the VM manager says the disc is missing and how to get it back (run the
+# installer again).
+GT_DIR=/usr/local/share/vexyon
+GT_URL=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win.iso
+GT_SHA=303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d
+FSP_URL=https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
+FSP_SHA=36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19
+has_sha() { [ -f "$1" ] && printf '%s  %s\n' "$2" "$1" | sha256sum -c --status 2>/dev/null; }
+# fetch_checked URL SHA FILE — to FILE (root's), only with the right checksum
+fetch_checked() {
   local tmp
-  # /var/tmp, not /tmp: /tmp is a RAM-backed tmpfs on Arch, and this is 750 MB.
-  tmp=$(mktemp -p /var/tmp vexyon-virtio-win.XXXXXX) || return 1
-  if ! curl -fL --retry 3 -o "$tmp" "$GT_URL"; then rm -f "$tmp"; return 1; fi
-  if ! printf '%s  %s\n' "$GT_SHA" "$tmp" | sha256sum -c --status; then
+  # /var/tmp, not /tmp: /tmp is a RAM-backed tmpfs on Arch, and this is 880 MB.
+  tmp=$(mktemp -p /var/tmp vexyon-download.XXXXXX) || return 1
+  if ! curl -fL --retry 3 -o "$tmp" "$1"; then rm -f "$tmp"; return 1; fi
+  if ! has_sha "$tmp" "$2"; then
     rm -f "$tmp"; echo "checksum mismatch: not installed" >&2; return 1
   fi
-  sudo install -D -m 0644 -o root -g root "$tmp" "$GT_ISO"
+  sudo install -D -m 0644 -o root -g root "$tmp" "$3"
+  rm -f "$tmp"
+}
+make_tools_disc() {
+  local tmp g="$SRC/share/vexyon/guest"
+  tmp=$(mktemp -p /var/tmp vexyon-tools.XXXXXX) || return 1
+  if ! "$TOOLS/vexyon-tools" vexyon-vm-install tools "$tmp" \
+      vexyon-guest.exe="$g/vexyon-guest.exe" vexyon-guest="$g/vexyon-guest" \
+      install.sh="$g/install.sh" autorun.inf="$g/autorun.inf" \
+      winfsp.msi="$GT_DIR/winfsp.msi" \
+      virtio-win-guest-tools.exe="$GT_DIR/virtio-win.iso::virtio-win-guest-tools.exe" \
+      viogpudo/w10/vgpusrv.exe="$GT_DIR/virtio-win.iso::viogpudo/w10/amd64/vgpusrv.exe" \
+      viogpudo/w10/viogpuap.exe="$GT_DIR/virtio-win.iso::viogpudo/w10/amd64/viogpuap.exe" \
+      viogpudo/w11/vgpusrv.exe="$GT_DIR/virtio-win.iso::viogpudo/w11/amd64/vgpusrv.exe" \
+      viogpudo/w11/viogpuap.exe="$GT_DIR/virtio-win.iso::viogpudo/w11/amd64/viogpuap.exe" >/dev/null; then
+    rm -f "$tmp"; return 1
+  fi
+  sudo install -D -m 0644 -o root -g root "$tmp" "$GT_DIR/vexyon-tools.iso"
   rm -f "$tmp"
 }
 if command -v virsh >/dev/null 2>&1; then
   section "VM guest tools"
-  if [ -f "$GT_ISO" ] && printf '%s  %s\n' "$GT_SHA" "$GT_ISO" | sha256sum -c --status 2>/dev/null; then
-    ok "VM guest tools disc (virtio-win 0.1.285) already in place"
+  if has_sha "$GT_DIR/virtio-win.iso" "$GT_SHA"; then
+    ok "Windows drivers disc (virtio-win 0.1.302) already in place"
   else
-    try_step "Downloading the VM guest tools disc (virtio-win 0.1.285, ~750 MB, checksum-verified)" \
+    try_step "Downloading the Windows drivers disc (virtio-win 0.1.302, ~880 MB, checksum-verified)" \
+      "Windows VMs will be made with slower, emulated devices" \
+      fetch_checked "$GT_URL" "$GT_SHA" "$GT_DIR/virtio-win.iso"
+  fi
+  has_sha "$GT_DIR/winfsp.msi" "$FSP_SHA" ||
+    try_step "Downloading WinFsp (shared folders in Windows VMs, 2 MB, checksum-verified)" \
       "the VM manager will say the guest tools disc is missing" \
-      fetch_guest_tools
+      fetch_checked "$FSP_URL" "$FSP_SHA" "$GT_DIR/winfsp.msi"
+  if [ -f "$GT_DIR/virtio-win.iso" ] && [ -f "$GT_DIR/winfsp.msi" ]; then
+    try_step "Making the Vexyon Guest Tools disc" \
+      "the VM manager will say the guest tools disc is missing" \
+      make_tools_disc
   fi
 fi
 
@@ -863,7 +902,7 @@ step "Deploying shell to ~/.config and ~/.local/share/vexyon" deploy_trees
 link_helpers() {
   local f bin="$HOME/.config/vexyon/bin"
   # install to a new file, then rename: the ones in use now keep running
-  for f in vexyon-tools vexyon-modules vexyon-portal; do
+  for f in vexyon-tools vexyon-modules vexyon-portal libvexyon_viewer.so; do
     install -Dm755 "$TOOLS/$f" "$bin/.$f.new" && mv -f "$bin/.$f.new" "$bin/$f" || return 1
   done
   while IFS= read -r f; do
